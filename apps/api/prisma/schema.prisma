@@ -1,0 +1,408 @@
+// Prisma schema for the WhatsApp Business AI CRM platform.
+// Multi-tenant: every domain entity hangs off Company.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [vector]
+}
+
+// ---------- Enums ----------
+
+enum UserRole {
+  OWNER
+  ADMIN
+  SUPERVISOR
+  AGENT
+}
+
+enum ConversationStage {
+  NEW_LEAD
+  INTERESTED
+  QUALIFIED
+  QUOTE_SENT
+  FOLLOW_UP
+  NEGOTIATION
+  WON
+  LOST
+  RECURRING_CUSTOMER
+}
+
+enum MessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum MessageSenderType {
+  CONTACT
+  AI
+  HUMAN_AGENT
+  SYSTEM
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  DOCUMENT
+  AUDIO
+  VIDEO
+  LOCATION
+  TEMPLATE
+  STICKER
+  CONTACTS
+  INTERACTIVE
+}
+
+enum MessageStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+enum FollowUpStatus {
+  PENDING
+  SENT
+  CANCELLED
+  FAILED
+}
+
+enum ReminderStatus {
+  PENDING
+  DONE
+  CANCELLED
+}
+
+enum KnowledgeSourceType {
+  PDF
+  DOCX
+  XLSX
+  WEBSITE
+  TEXT
+  FAQ
+}
+
+enum KnowledgeDocumentStatus {
+  PENDING
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum CampaignStatus {
+  DRAFT
+  SCHEDULED
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum WhatsappNumberStatus {
+  CONNECTED
+  DISCONNECTED
+  ERROR
+}
+
+// ---------- Core tenancy ----------
+
+model Company {
+  id        String   @id @default(cuid())
+  name      String
+  timezone  String   @default("America/Argentina/Buenos_Aires")
+  planId    String   @default("trial")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users              User[]
+  whatsappNumbers    WhatsappNumber[]
+  contacts           Contact[]
+  conversations      Conversation[]
+  followUpRules      FollowUpRule[]
+  reminders          Reminder[]
+  documents          Document[]
+  knowledgeDocuments KnowledgeBaseDocument[]
+  campaigns          Campaign[]
+  auditLogs          AuditLog[]
+
+  @@map("companies")
+}
+
+model User {
+  id                String   @id @default(cuid())
+  companyId         String
+  email             String
+  passwordHash      String
+  name              String
+  role              UserRole @default(AGENT)
+  isActive          Boolean  @default(true)
+  twoFactorSecret   String?
+  twoFactorEnabled  Boolean  @default(false)
+  avatarUrl         String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  company               Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  assignedConversations Conversation[] @relation("AssignedAgent")
+  reminders             Reminder[]
+  auditLogs             AuditLog[]
+
+  @@unique([companyId, email])
+  @@index([companyId])
+  @@map("users")
+}
+
+model WhatsappNumber {
+  id                  String               @id @default(cuid())
+  companyId           String
+  displayPhoneNumber  String
+  phoneNumberId       String               @unique
+  wabaId              String
+  accessTokenEnc      String
+  webhookVerifyToken  String
+  status              WhatsappNumberStatus @default(DISCONNECTED)
+  aiEnabled           Boolean              @default(true)
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+
+  company       Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  conversations Conversation[]
+
+  @@index([companyId])
+  @@map("whatsapp_numbers")
+}
+
+model Contact {
+  id             String   @id @default(cuid())
+  companyId      String
+  waId            String  // WhatsApp phone number (E.164, no +)
+  name            String?
+  email           String?
+  city            String?
+  contactCompany  String?
+  notes           String?
+  tags            String[] @default([])
+  interests       String[] @default([])
+  source          String?  @default("whatsapp")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  company       Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  conversations Conversation[]
+
+  @@unique([companyId, waId])
+  @@index([companyId])
+  @@map("contacts")
+}
+
+model Conversation {
+  id                   String            @id @default(cuid())
+  companyId            String
+  contactId            String
+  whatsappNumberId     String
+  stage                ConversationStage @default(NEW_LEAD)
+  assignedUserId        String?
+  aiEnabled             Boolean           @default(true)
+  aiHandoffReason       String?
+  lastMessageAt         DateTime?
+  nextFollowUpAt        DateTime?
+  purchaseProbability   Int               @default(0) // 0-100
+  estimatedDealValue    Decimal?          @db.Decimal(12, 2)
+  summary               String?
+  sentiment             String?
+  createdAt             DateTime          @default(now())
+  updatedAt             DateTime          @updatedAt
+
+  company         Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  contact         Contact            @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  whatsappNumber  WhatsappNumber     @relation(fields: [whatsappNumberId], references: [id], onDelete: Cascade)
+  assignedUser    User?              @relation("AssignedAgent", fields: [assignedUserId], references: [id])
+  messages        Message[]
+  scheduledFollowUps ScheduledFollowUp[]
+  reminders       Reminder[]
+  notes           ConversationNote[]
+
+  @@index([companyId, stage])
+  @@index([contactId])
+  @@map("conversations")
+}
+
+model ConversationNote {
+  id             String   @id @default(cuid())
+  conversationId String
+  authorUserId   String?
+  body           String
+  createdAt      DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId])
+  @@map("conversation_notes")
+}
+
+model Message {
+  id               String            @id @default(cuid())
+  conversationId   String
+  direction        MessageDirection
+  senderType       MessageSenderType
+  type             MessageType       @default(TEXT)
+  content          String?
+  mediaUrl         String?
+  mediaId          String?
+  whatsappMessageId String?
+  status           MessageStatus     @default(QUEUED)
+  metadata         Json?
+  createdAt        DateTime          @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+model FollowUpRule {
+  id           String   @id @default(cuid())
+  companyId    String
+  name         String
+  delayMinutes Int
+  order        Int      @default(0)
+  active       Boolean  @default(true)
+  promptHint   String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  company            Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  scheduledFollowUps ScheduledFollowUp[]
+
+  @@index([companyId])
+  @@map("follow_up_rules")
+}
+
+model ScheduledFollowUp {
+  id             String         @id @default(cuid())
+  conversationId String
+  ruleId         String
+  runAt          DateTime
+  status         FollowUpStatus @default(PENDING)
+  executedAt     DateTime?
+  jobId          String?
+  createdAt      DateTime       @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  rule         FollowUpRule  @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId])
+  @@index([status, runAt])
+  @@map("scheduled_follow_ups")
+}
+
+model Reminder {
+  id             String          @id @default(cuid())
+  companyId      String
+  userId         String
+  conversationId String?
+  title          String
+  description    String?
+  dueAt          DateTime
+  status         ReminderStatus  @default(PENDING)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+
+  @@index([companyId, dueAt])
+  @@index([userId])
+  @@map("reminders")
+}
+
+model Document {
+  id              String   @id @default(cuid())
+  companyId       String
+  name            String
+  type            String   // pdf, image, video, audio, zip, link
+  fileUrl         String
+  triggerKeywords String[] @default([])
+  description     String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@map("documents")
+}
+
+model KnowledgeBaseDocument {
+  id             String                  @id @default(cuid())
+  companyId      String
+  name           String
+  sourceType     KnowledgeSourceType
+  originalUrl    String?
+  status         KnowledgeDocumentStatus @default(PENDING)
+  errorMessage   String?
+  createdAt      DateTime                @default(now())
+  updatedAt      DateTime                @updatedAt
+
+  company Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  chunks  KnowledgeChunk[]
+
+  @@index([companyId])
+  @@map("knowledge_base_documents")
+}
+
+model KnowledgeChunk {
+  id         String                 @id @default(cuid())
+  documentId String
+  content    String
+  tokenCount Int
+  embedding  Unsupported("vector(1536)")?
+  createdAt  DateTime               @default(now())
+
+  document KnowledgeBaseDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([documentId])
+  @@map("knowledge_chunks")
+}
+
+model Campaign {
+  id             String         @id @default(cuid())
+  companyId      String
+  name           String
+  templateName   String
+  targetTags     String[]       @default([])
+  status         CampaignStatus @default(DRAFT)
+  scheduledAt    DateTime?
+  sentCount      Int            @default(0)
+  deliveredCount Int            @default(0)
+  readCount      Int            @default(0)
+  failedCount    Int            @default(0)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@map("campaigns")
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  companyId String
+  userId    String?
+  action    String
+  meta      Json?
+  createdAt DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([companyId, createdAt])
+  @@map("audit_logs")
+}
